@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -16,7 +18,7 @@ class Question(BaseModel):
     end_seconds: float
     question: str
     topic: str
-    kind: str = Field(description="substantive or organizational")
+    kind: Literal["substantive", "organizational"]
 
 
 class QuestionBatch(BaseModel):
