@@ -1,16 +1,24 @@
 import json
 import os
-import tempfile
+from collections.abc import Iterator
 from pathlib import Path
+from time import perf_counter
 
 import streamlit as st
 
 from interview_review.extraction import (
+    DEFAULT_OPENROUTER_MODEL,
+    DEFAULT_OPENROUTER_WORKERS,
     extract_questions_locally,
-    extract_questions_with_openai,
+    extract_questions_with_openrouter,
 )
+from interview_review.models import Segment
 from interview_review.report import render_questions_markdown, render_transcript_markdown
-from interview_review.transcription import create_whisper_model, transcribe_media
+from interview_review.transcription import (
+    create_whisper_model,
+    transcribe_media,
+    transcribe_segments,
+)
 
 st.set_page_config(page_title="Interview → Markdown", page_icon="🎙️", layout="wide")
 
@@ -38,22 +46,37 @@ def main() -> None:
             ["int8", "float16", "float32"],
             index=0 if device == "cpu" else 1,
         )
+        batch_size = st.slider(
+            "Размер пакета Whisper",
+            min_value=1,
+            max_value=16,
+            value=4 if device == "cpu" else 8,
+            help="Большие пакеты требуют больше памяти. Размер 1 включает последовательный режим.",
+        )
         language = st.text_input("Язык (пусто = определить автоматически)", value="ru")
         analysis_mode = st.radio(
             "Анализ вопросов",
-            ["Точный — OpenAI", "Локальный — без API"],
+            ["Точный — OpenRouter", "Локальный — без API"],
             help="Точный режим лучше отличает интервьюеров от кандидата.",
         )
+        use_openrouter = analysis_mode.startswith("Точный")
         api_key = ""
-        openai_model = os.getenv("OPENAI_MODEL", "gpt-6-astra")
-        if analysis_mode.startswith("Точный"):
+        openrouter_model = os.getenv("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL)
+        max_workers = DEFAULT_OPENROUTER_WORKERS
+        if use_openrouter:
             api_key = st.text_input(
-                "OpenAI API key",
-                value=os.getenv("OPENAI_API_KEY", ""),
+                "Ключ API OpenRouter",
+                value=os.getenv("OPENROUTER_API_KEY", ""),
                 type="password",
+            ).strip()
+            openrouter_model = st.text_input("Модель OpenRouter", value=openrouter_model).strip()
+            max_workers = st.slider(
+                "Одновременные запросы к OpenRouter",
+                min_value=1,
+                max_value=8,
+                value=max_workers,
             )
-            openai_model = st.text_input("Модель OpenAI", value=openai_model)
-            st.caption("В API отправляется только текст расшифровки, не MP4.")
+            st.caption("В OpenRouter отправляется текст расшифровки с таймкодами.")
         include_organizational = st.checkbox("Включать служебные вопросы", value=False)
 
     uploaded = st.file_uploader(
@@ -71,8 +94,8 @@ def main() -> None:
         start = False
 
     if start:
-        if analysis_mode.startswith("Точный") and not api_key:
-            st.error("Для точного режима укажите OpenAI API key.")
+        if use_openrouter and (not api_key or not openrouter_model):
+            st.error("Для точного режима укажите ключ API и модель OpenRouter.")
             return
         process_upload(
             uploaded=uploaded,
@@ -80,9 +103,11 @@ def main() -> None:
             device=device,
             compute_type=compute_type,
             language=language.strip() or None,
-            analysis_mode=analysis_mode,
+            use_openrouter=use_openrouter,
             api_key=api_key,
-            openai_model=openai_model,
+            openrouter_model=openrouter_model,
+            max_workers=max_workers,
+            batch_size=batch_size,
             include_organizational=include_organizational,
         )
 
@@ -90,57 +115,75 @@ def main() -> None:
 
 
 def process_upload(**settings) -> None:
-    uploaded = settings.pop("uploaded")
+    started = perf_counter()
+    uploaded = settings["uploaded"]
     transcription_bar = st.progress(0, text="Подготовка модели распознавания…")
+    analysis_status = st.empty()
 
-    with tempfile.TemporaryDirectory(prefix="interview-review-") as temporary_directory:
-        media_path = Path(temporary_directory) / uploaded.name
-        media_path.write_bytes(uploaded.getbuffer())
+    def transcription_progress(value: float, text: str) -> None:
+        transcription_bar.progress(value, text=f"Расшифровка: {value:.0%} — {text[:70]}")
 
-        try:
-            model = load_whisper_model(
-                settings["whisper_model"], settings["device"], settings["compute_type"]
+    def analysis_progress(completed: int, total: int | None) -> None:
+        if total is None:
+            analysis_status.caption(f"OpenRouter · обработано блоков: {completed}")
+        elif total:
+            analysis_status.progress(completed / total, text=f"OpenRouter · {completed} из {total}")
+        else:
+            analysis_status.caption("OpenRouter · в расшифровке нет реплик")
+
+    try:
+        model = load_whisper_model(
+            settings["whisper_model"], settings["device"], settings["compute_type"]
+        )
+        uploaded.seek(0)
+        transcription_options = {
+            "language": settings["language"],
+            "progress_callback": transcription_progress,
+            "batch_size": settings["batch_size"],
+        }
+        if settings["use_openrouter"]:
+            transcript, detected_language, duration = transcribe_segments(
+                model, uploaded, **transcription_options
             )
+            segments: list[Segment] = []
+
+            def collect_transcript() -> Iterator[Segment]:
+                for segment in transcript:
+                    segments.append(segment)
+                    yield segment
+
+            result = extract_questions_with_openrouter(
+                collect_transcript(),
+                api_key=settings["api_key"],
+                model=settings["openrouter_model"],
+                include_organizational=settings["include_organizational"],
+                progress_callback=analysis_progress,
+                max_workers=settings["max_workers"],
+            )
+        else:
             segments, detected_language, duration = transcribe_media(
-                model,
-                media_path,
-                language=settings["language"],
-                progress_callback=lambda value, text: transcription_bar.progress(
-                    value, text=f"Расшифровка: {value:.0%} — {text[:70]}"
-                ),
+                model, uploaded, **transcription_options
             )
-            analysis_bar = st.progress(0, text="Выделение вопросов…")
-            if settings["analysis_mode"].startswith("Точный"):
-                result = extract_questions_with_openai(
-                    segments,
-                    api_key=settings["api_key"],
-                    model=settings["openai_model"],
-                    include_organizational=settings["include_organizational"],
-                    progress_callback=lambda value, text: analysis_bar.progress(value, text=text),
-                )
-            else:
-                result = extract_questions_locally(
-                    segments, include_organizational=settings["include_organizational"]
-                )
-                analysis_bar.progress(1.0, text="Локальный анализ завершён")
+            result = extract_questions_locally(
+                segments, include_organizational=settings["include_organizational"]
+            )
 
-            report = render_questions_markdown(
-                uploaded.name, duration, detected_language, result
-            )
-            transcript = render_transcript_markdown(uploaded.name, segments)
-            jsonl = "\n".join(
-                json.dumps(segment.model_dump(), ensure_ascii=False) for segment in segments
-            )
-            st.session_state["interview_results"] = {
-                "report": report,
-                "transcript": transcript,
-                "jsonl": jsonl,
-                "source_stem": Path(uploaded.name).stem,
-                "question_count": len(result.questions),
-            }
-            st.success(f"Готово: найдено вопросов — {len(result.questions)}")
-        except Exception as error:
-            st.exception(error)
+        report = render_questions_markdown(uploaded.name, duration, detected_language, result)
+        transcript_markdown = render_transcript_markdown(uploaded.name, segments)
+        jsonl = "\n".join(
+            json.dumps(segment.model_dump(), ensure_ascii=False) for segment in segments
+        )
+        st.session_state["interview_results"] = {
+            "report": report,
+            "transcript": transcript_markdown,
+            "jsonl": jsonl,
+            "source_stem": Path(uploaded.name).stem,
+            "question_count": len(result.questions),
+        }
+        elapsed = round(perf_counter() - started)
+        st.success(f"Найдено вопросов: {len(result.questions)} · Время обработки: {elapsed} с")
+    except Exception as error:
+        st.exception(error)
 
 
 def show_results() -> None:
